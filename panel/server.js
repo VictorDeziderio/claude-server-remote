@@ -212,6 +212,12 @@ async function handle(req, res) {
           audit('fs.upload', { ip: auth.clientIp(req), path: u.searchParams.get('path') || '', ok: r.ok, size: r.size || 0 });
           return sendJson(res, r.status || 200, r);
         }
+        if (url === '/api/fs/upload-chunk') {
+          const q = Object.fromEntries(u.searchParams);
+          const r = await files.fsUploadChunk(q, req);
+          if (r.done || (q.offset === '0' && !r.ok)) audit('fs.upload', { ip: auth.clientIp(req), path: q.path || '', ok: r.ok, size: r.size || 0, chunked: true });
+          return sendJson(res, r.status || 200, r);
+        }
         if (url === '/api/backup/import') {
           const r = await restore.upload(req, u.searchParams.get('name') || '');
           audit('backup.import', { ip: auth.clientIp(req), ok: r.ok, size: r.size || 0, kind: r.kind || '' });

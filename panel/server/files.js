@@ -27,6 +27,12 @@ const BASE = cfg.FS_BASE;
 const MAX_TEXT = 2 * 1024 * 1024;     // leitura/edicao inline
 const MAX_SAVE = 5 * 1024 * 1024;
 const MAX_UPLOAD = 100 * 1024 * 1024;
+// big files from the file manager go in pieces (a proxy like Cloudflare cuts a single request at 100MB
+// and ~100s): each piece <= MAX_CHUNK, the whole file <= MAX_BIG_UPLOAD (UPLOAD_MAX_MB in .env)
+const MAX_CHUNK = 64 * 1024 * 1024;
+const MAX_BIG_UPLOAD = (Number(process.env.UPLOAD_MAX_MB) || 20480) * 1024 * 1024;
+// an unfinished piece upload left behind (tab closed, network gone for good) is removed after this
+const PART_TTL_MS = 24 * 3600 * 1000;
 
 let baseReal = null;
 const realBase = () => {
@@ -253,8 +259,10 @@ function streamUpload(full, req, overwrite, opts = {}) {
   }
   activeUploads++;
   const idleMs = opts.idleMs || UPLOAD_IDLE_MS;
-  const max = opts.max || MAX_UPLOAD;
-  const tmp = full + '.upload-' + crypto.randomBytes(8).toString('hex') + '.tmp';
+  const max = opts.max ?? MAX_UPLOAD;
+  // opts.part: append to this temp file (one piece of a chunked upload) and keep it on failure, so
+  // the client can resume from its size; opts.commit(size) then decides the answer (rename or not)
+  const tmp = opts.part || full + '.upload-' + crypto.randomBytes(8).toString('hex') + '.tmp';
   return new Promise((resolve) => {
     let size = 0, over = false, writeErr = null, out = null, done = false, ended = false, paused = false, idle = null;
     const finish = (v) => {
@@ -263,7 +271,7 @@ function streamUpload(full, req, overwrite, opts = {}) {
       if (idle) clearTimeout(idle);
       if (out && !out.closed) out.destroy();
       activeUploads--;
-      if (!v.ok) { try { fs.rmSync(tmp, { force: true }); } catch { /* */ } }
+      if (!v.ok && !opts.part) { try { fs.rmSync(tmp, { force: true }); } catch { /* */ } }
       resolve(v);
     };
     // inactivity: counts only while WE are waiting for the client (not while paused for the disk)
@@ -280,7 +288,7 @@ function streamUpload(full, req, overwrite, opts = {}) {
     let fd;
     try {
       fs.mkdirSync(path.dirname(full), { recursive: true });
-      fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | NOFOLLOW);
+      fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | (opts.part ? fs.constants.O_APPEND : fs.constants.O_EXCL) | NOFOLLOW);
     } catch (e) { return finish({ ok: false, msg: e.message }); }
     out = fs.createWriteStream(null, { fd, autoClose: true });
     const resume = () => { if (paused) { paused = false; req.resume(); arm(); } };
@@ -290,6 +298,7 @@ function streamUpload(full, req, overwrite, opts = {}) {
     out.on('close', () => {
       if (done || !ended) return;
       if (writeErr) return finish({ ok: false, msg: writeErr.message });
+      if (opts.commit) return finish(opts.commit(size));
       if (!overwrite && fs.existsSync(full)) return finish({ ok: false, code: 'EXISTS', msg: tr('srv.existsOverwrite') });
       try { fs.renameSync(tmp, full); }
       catch (e) { return finish({ ok: false, msg: e.message }); }
@@ -317,6 +326,51 @@ function streamUpload(full, req, overwrite, opts = {}) {
   });
 }
 
+// one piece of a big upload from the file manager (POST /api/fs/upload-chunk).
+// q: { path, id (client-made, hex), offset (bytes already sent), total (file size), overwrite }.
+// Pieces are appended to <file>.upload-<id>.tmp; `offset` must match its size, otherwise the answer is
+// 409 code OFFSET with the real size (the client resumes from there after a dropped piece). The last
+// piece renames it to the final name; if the name is taken and overwrite is off the answer is EXISTS
+// and the temp file STAYS: the client asks, then sends an empty piece at offset=total with overwrite=1.
+// -> {ok, size, done, path?, msg?} | {ok:false, code?, size?, msg, status?}
+const PART_ID = /^[a-f0-9]{16,64}$/;
+function fsUploadChunk(q, req) {
+  const { full, err } = guard(q.path || '');
+  if (err) return Promise.resolve({ ok: false, msg: err });
+  if (full === BASE) return Promise.resolve({ ok: false, msg: tr('srv.badPath') });
+  const id = String(q.id || ''), offset = Number(q.offset), total = Number(q.total);
+  if (!PART_ID.test(id) || !Number.isSafeInteger(offset) || !Number.isSafeInteger(total) || offset < 0 || total < 0 || offset > total) {
+    return Promise.resolve({ ok: false, status: 400, msg: tr('srv.badPath') });
+  }
+  if (total > MAX_BIG_UPLOAD) return Promise.resolve({ ok: false, status: 413, msg: tr('srv.uploadTooBig', { mb: MAX_BIG_UPLOAD / 1024 / 1024 }) });
+  const part = full + '.upload-' + id + '.tmp';
+  if (offset === 0) cleanOldParts(path.dirname(full));
+  let have = 0;
+  try { const st = fs.lstatSync(part); if (!st.isFile()) return Promise.resolve({ ok: false, msg: tr('srv.badPath') }); have = st.size; }
+  catch { /* no piece yet */ }
+  if (have !== offset) return Promise.resolve({ ok: false, status: 409, code: 'OFFSET', size: have, msg: 'offset ' + offset + ' != ' + have });
+  const commit = (n) => {
+    const size = offset + n;
+    if (size > total) { try { fs.rmSync(part, { force: true }); } catch { /* */ } return { ok: false, status: 400, msg: tr('srv.uploadTooBig', { mb: Math.round(total / 1024 / 1024) }) }; }
+    if (size < total) return { ok: true, done: false, size };
+    if (q.overwrite !== '1' && fs.existsSync(full)) return { ok: false, code: 'EXISTS', size, msg: tr('srv.existsOverwrite') };
+    try { fs.renameSync(part, full); } catch (e) { return { ok: false, size, msg: e.message }; }
+    return { ok: true, done: true, size, path: relOf(full), msg: tr('srv.uploaded', { path: relOf(full), size }) };
+  };
+  return streamUpload(full, req, true, { part, commit, max: Math.min(MAX_CHUNK, total - offset) });
+}
+// removes the leftovers of piece uploads that never finished (older than PART_TTL_MS) in one folder
+function cleanOldParts(dir) {
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return; }
+  const now = Date.now();
+  for (const n of names) {
+    if (!/\.upload-[a-f0-9]{16,64}\.tmp$/.test(n)) continue;
+    const f = path.join(dir, n);
+    try { const st = fs.lstatSync(f); if (st.isFile() && now - st.mtimeMs > PART_TTL_MS) fs.rmSync(f, { force: true }); } catch { /* */ }
+  }
+}
+
 // a file sent from the chat or dropped on the terminal: saved under <dir>/.chat-uploads/<yyyy-mm>/
 // with a random prefix (never overwrites, never leaves `dir`) -> {ok, path, size} | {ok:false, msg}
 const UPLOAD_DIR = '.chat-uploads';
@@ -334,4 +388,4 @@ async function saveUpload(dir, name, req) {
   return r.ok ? { ok: true, path: full, size: r.size } : r;
 }
 
-module.exports = { UPLOAD_IDLE_MS, UPLOAD_DIR, saveUpload, fsStat, fsList, fsRead, fsSave, fsCreate, fsDelete, fsRename, fsDownload, fsUploadStream, MAX_UPLOAD, confine, streamUpload, MIME };
+module.exports = { UPLOAD_IDLE_MS, UPLOAD_DIR, saveUpload, fsStat, fsList, fsRead, fsSave, fsCreate, fsDelete, fsRename, fsDownload, fsUploadStream, fsUploadChunk, cleanOldParts, MAX_UPLOAD, MAX_CHUNK, MAX_BIG_UPLOAD, confine, streamUpload, MIME };

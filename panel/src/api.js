@@ -50,6 +50,48 @@ export const fsUpload = (p, file, overwrite = false) =>
     method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
   }).then(handle)
 
+// big upload from the file manager: the file goes in pieces (a proxy like Cloudflare cuts one request
+// at 100MB / ~100s), each piece by XHR for the progress bar; a piece that fails is sent again
+// (the server answers the size it really has: code OFFSET) up to 6 times with a growing wait.
+// opts: { overwrite, onProgress(sent, total), chunk } -> { promise -> result, abort() }
+// The result of a taken name is { ok:false, code:'EXISTS', finish(overwrite) -> promise } so the
+// question is asked WITHOUT sending the file again.
+export const UPLOAD_CHUNK = 8 * 1024 * 1024
+export function fsUploadBig(p, file, opts = {}) {
+  const chunk = opts.chunk || UPLOAD_CHUNK
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')
+  const total = file.size
+  let xhr = null, aborted = false
+  const send = (offset, body, overwrite) => new Promise((resolve) => {
+    xhr = new XMLHttpRequest()
+    xhr.open('POST', '/api/fs/upload-chunk?' + q({ path: p, id, offset, total, overwrite: overwrite ? '1' : '0' }))
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream')
+    xhr.upload.onprogress = (e) => opts.onProgress?.(Math.min(total, offset + e.loaded), total)
+    xhr.onload = () => { let j = null; try { j = JSON.parse(xhr.responseText) } catch { /* not JSON */ } resolve(j || { ok: false, net: xhr.status >= 500 || xhr.status === 0, msg: `HTTP ${xhr.status}` }) }
+    xhr.onerror = () => resolve({ ok: false, net: true, msg: 'network error' })
+    xhr.onabort = () => resolve({ ok: false, aborted: true, msg: 'aborted' })
+    xhr.send(body)
+  })
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+  const run = async (overwrite) => {
+    let offset = 0, fails = 0
+    for (;;) {
+      if (aborted) return { ok: false, aborted: true, msg: 'aborted' }
+      const end = Math.min(total, offset + chunk)
+      const r = await send(offset, file.slice(offset, end), overwrite)
+      if (r.aborted || aborted) return { ok: false, aborted: true, msg: 'aborted' }
+      if (r.ok && r.done) return r
+      if (r.ok) { offset = r.size; fails = 0; opts.onProgress?.(offset, total); continue }
+      if (r.code === 'EXISTS') return { ...r, finish: (ow) => (ow ? send(total, new Blob([]), true) : Promise.resolve({ ok: false, msg: 'skipped' })) }
+      if (r.code === 'OFFSET' && Number.isFinite(r.size) && r.size <= total) { offset = r.size; if (++fails > 6) return r; continue }
+      if (!r.net || ++fails > 6) return r
+      await wait(Math.min(30000, 1000 * 2 ** fails))
+      // after a network error ask where the server stopped: an empty piece at the old offset answers OFFSET + size
+    }
+  }
+  return { promise: run(!!opts.overwrite), abort: () => { aborted = true; xhr?.abort() } }
+}
+
 // --- terminal: WebSocket real + REST de apoio ---
 // a file dropped/pasted on the terminal -> {ok, path} (the server keeps it inside the project)
 export const termUpload = (name, file) =>

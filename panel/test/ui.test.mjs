@@ -209,6 +209,21 @@ try {
     for (let i = 0; i < 20 && fs.readFileSync(path.join(ROOT, 'projects', 'demo', 'same.txt'), 'utf8') !== 'new'; i++) await page.waitForTimeout(150)
     ok('"Replace" overwrites the file', fs.readFileSync(path.join(ROOT, 'projects', 'demo', 'same.txt'), 'utf8') === 'new')
   }
+  // ---- big file: sent in 8MB pieces with a progress bar (owner 2026-11-29, ~2GB file behind Cloudflare)
+  {
+    const big = Buffer.alloc(20 * 1024 * 1024, 7); big[big.length - 1] = 9
+    await page.goto(BASE + '/files/projects/demo')
+    const inp = page.locator('input[type="file"]').first()
+    await inp.waitFor({ state: 'attached', timeout: 8000 })
+    await inp.setInputFiles({ name: 'big.bin', mimeType: 'application/octet-stream', buffer: big })
+    const bar = await page.locator('[data-testid="upload-progress"]').waitFor({ timeout: 5000 }).then(() => true).catch(() => false)
+    const dest = path.join(ROOT, 'projects', 'demo', 'big.bin')
+    for (let i = 0; i < 100 && !fs.existsSync(dest); i++) await page.waitForTimeout(150)
+    ok('big upload: progress bar shown', bar)
+    ok('big upload: file complete on disk (3 pieces)', fs.existsSync(dest) && Buffer.compare(fs.readFileSync(dest), big) === 0)
+    await page.locator('[data-testid="upload-progress"]').waitFor({ state: 'detached', timeout: 5000 }).catch(() => {})
+    ok('big upload: bar gone at the end', (await page.locator('[data-testid="upload-progress"]').count()) === 0)
+  }
   // ---- leaving the editor with unsaved edits asks first (panel modal); Cancel keeps the edits
   fs.writeFileSync(path.join(ROOT, 'projects', 'demo', 'edit.txt'), 'hello')
   await page.goto(BASE + '/files/projects/demo/edit.txt')

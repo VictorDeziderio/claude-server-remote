@@ -17,6 +17,30 @@ const iconFor = (name) => {
   return FileText
 }
 
+// progress of the upload in course: file i/n, bar, %, size sent, speed, time left, cancel
+function UploadBar({ up, onCancel }) {
+  const pct = up.total ? Math.min(100, (up.sent / up.total) * 100) : 100
+  const left = up.bps > 0 ? Math.max(0, (up.total - up.sent) / up.bps) : 0
+  const eta = left >= 3600 ? `${Math.floor(left / 3600)}h${String(Math.round((left % 3600) / 60)).padStart(2, '0')}` : left >= 60 ? `${Math.floor(left / 60)}min${String(Math.round(left % 60)).padStart(2, '0')}` : `${Math.round(left)}s`
+  return (
+    <div className="space-y-1.5 border-b border-border px-3 py-2 text-sm" data-testid="upload-progress" role="status" aria-live="polite">
+      <div className="flex items-center gap-2">
+        <Upload className="h-4 w-4 shrink-0 text-primary" />
+        <span className="min-w-0 flex-1 truncate">{up.n > 1 && <span className="text-muted-foreground">{up.i}/{up.n} · </span>}{up.name}</span>
+        <span className="font-mono text-xs font-medium" data-testid="upload-pct">{Math.floor(pct)}%</span>
+        <Btn size="sm" variant="ghost" onClick={onCancel}>{t('files.uploadCancel')}</Btn>
+      </div>
+      <div className="h-2 overflow-hidden rounded-full bg-muted" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.floor(pct)}>
+        <div className="h-full rounded-full bg-primary transition-[width] duration-300" style={{ width: pct + '%' }} />
+      </div>
+      <div className="flex justify-between font-mono text-[11px] text-muted-foreground">
+        <span>{fmtSize(up.sent)} / {fmtSize(up.total)}</span>
+        {up.bps > 0 && <span>{fmtSize(up.bps)}/s · {t('files.uploadLeft', { t: eta })}</span>}
+      </div>
+    </div>
+  )
+}
+
 // File manager. `path` + `onNavigate` come from outside (URL on the page, local state when
 // embedded in the terminal). Folder -> list; file -> editor (CodeMirror, loaded on demand).
 // path breadcrumb of the file browser
@@ -171,17 +195,36 @@ export default function Files({ path: cur = '', onNavigate, onFlash, embedded = 
     onFlash?.(r)
     load()
   }
+  // big files go in pieces with a progress bar (api.fsUploadBig); `up` drives the bar
+  const [up, setUp] = useState(null) // { name, i, n, sent, total, bps, abort }
+  const upAbort = useRef(null)
   const upload = async (files) => {
     if (!files || !files.length) return
+    files = Array.from(files)
     setBusy('upload')
-    let okN = 0
-    for (const f of files) {
+    let okN = 0, stopped = false
+    for (let i = 0; i < files.length && !stopped; i++) {
+      const f = files[i]
       const target = joinPath(cur, f.name)
-      let r = await api.fsUpload(target, f, false)
-      if (!r.ok && r.code === 'EXISTS' && (await ask(t('files.overwrite', { name: f.name }), { yes: t('files.overwriteYes') }))) r = await api.fsUpload(target, f, true)
+      const t0 = Date.now()
+      let last = { at: t0, sent: 0, bps: 0 }
+      const job = api.fsUploadBig(target, f, {
+        onProgress: (sent, total) => {
+          const now = Date.now()
+          if (now - last.at >= 700) last = { at: now, sent, bps: ((sent - last.sent) * 1000) / (now - last.at) * 0.6 + last.bps * 0.4 }
+          setUp({ name: f.name, i: i + 1, n: files.length, sent, total, bps: last.bps })
+        },
+      })
+      upAbort.current = job.abort
+      setUp({ name: f.name, i: i + 1, n: files.length, sent: 0, total: f.size, bps: 0 })
+      let r = await job.promise
+      if (!r.ok && r.code === 'EXISTS') r = await r.finish(await ask(t('files.overwrite', { name: f.name }), { yes: t('files.overwriteYes') }))
       if (r.ok) okN++
-      else onFlash?.(r)
+      else if (r.aborted) { stopped = true; onFlash?.({ ok: false, msg: t('files.uploadCanceled', { name: f.name }) }) }
+      else if (r.msg !== 'skipped') onFlash?.(r)
     }
+    upAbort.current = null
+    setUp(null)
     setBusy('')
     if (okN) onFlash?.({ ok: true, msg: t('files.uploaded', { n: okN, dir: cur || '' }) })
     load()
@@ -260,6 +303,7 @@ export default function Files({ path: cur = '', onNavigate, onFlash, embedded = 
         </div>
       </div>
 
+      {up && <UploadBar up={up} onCancel={() => upAbort.current?.()} />}
       <div className={`min-h-0 overflow-auto p-1.5 ${embedded ? 'flex-1' : 'max-h-[70vh]'}`}>
         {creating && (
           <div className="flex items-center gap-2 px-3 py-2 text-sm text-foreground/80">
